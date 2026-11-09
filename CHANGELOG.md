@@ -4,7 +4,7 @@
 ### Changed
 - `httpx` is now capped below 1.0. Its 1.0 pre-releases have no `AsyncClient`, so an install that resolved one (for example with pre-releases allowed) failed on the first printer call; the cap keeps a future 1.0 release from doing the same to fresh installs.
 - `src/klipper_mcp/outcomes.py` is re-copied from orcaslicer-mcp, which now owns the outcome-store schema. Schema v2 adds the `failure_reason`, `est_time_s` and `est_filament_g` columns; they are added on the first write, and older readers keep working.
-- The default store location is `PRINT_OUTCOMES_DIR`, else `~/projects/_shared/print-outcomes` if that folder already exists, else `~/.orcaslicer-mcp/outcomes`. The unit in `deploy/` sets `PRINT_OUTCOMES_DIR` explicitly.
+- The default store location is `PRINT_OUTCOMES_DIR`, else `~/.orcaslicer-mcp/outcomes`. A shared folder under `~/projects` is no longer picked up on its own: set `PRINT_OUTCOMES_DIR` to keep using one. The unit in `deploy/` sets `PRINT_OUTCOMES_DIR` explicitly.
 - A finished job only joins a slice that was saved no later than the job started, with a 120 second allowance for clock differences between the machines.
 - The store module's default `printer_id` is `unknown` when a caller passes none. The recorder always passes its configured `PRINTER_ID`.
 - Requires the mcp SDK 2.x (`mcp>=2.2,<3`): `FastMCP` became `MCPServer`. The server now reports its own package version to clients.
