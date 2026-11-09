@@ -25,7 +25,7 @@ Environment variables. Only `MOONRAKER_URL` is required; the rest are optional (
 | `MOONRAKER_FALLBACK_URL` | none | A second address for the same printer, for example its fixed IP `http://192.0.2.10:7125`. Tried if the primary is unreachable (mDNS names drop sometimes; a fixed IP does not). Whichever URL answers is remembered for the rest of the process, so later calls skip the dead one; if the remembered URL stops answering, both are tried again. |
 | `MOONRAKER_TIMEOUT` | `15` | Seconds allowed for a whole request (read/write phases). |
 | `MOONRAKER_CONNECT_TIMEOUT` | `3` | Seconds allowed to connect. Kept short so an mDNS name that no longer resolves fails over to the IP in seconds, not after the full request timeout. |
-| `PRINT_OUTCOMES_DIR` | `~/projects/_shared/print-outcomes` if that folder already exists, else `~/.orcaslicer-mcp/outcomes` | Directory holding `outcomes.db`, the print-outcome store shared with orcaslicer-mcp. |
+| `PRINT_OUTCOMES_DIR` | `~/.orcaslicer-mcp/outcomes` | Directory holding `outcomes.db`, the print-outcome store shared with orcaslicer-mcp. |
 | `PRINTER_ID` | the host name in `MOONRAKER_URL` | Tag written on every recorded row. Only matters once a second printer exists. orcaslicer-mcp uses the same rule for its printer address, so both tag a print alike when they point at the same host. |
 
 There is one printer behind this server. If you have more than one, run a separate instance
@@ -133,7 +133,6 @@ syscall filter. The service can only write to the folder in `ReadWritePaths=`, a
 must exist before it starts. If you move `PRINT_OUTCOMES_DIR`, move `ReadWritePaths=` with it.
 
 The store is `outcomes.db` in `PRINT_OUTCOMES_DIR`. Without that variable it is in
-`~/projects/_shared/print-outcomes` if that folder already exists, else in
 `~/.orcaslicer-mcp/outcomes`. orcaslicer-mcp owns the schema: `src/klipper_mcp/outcomes.py` is a
 vendored copy of its store module (do not edit it here, re-copy it from orcaslicer-mcp). The store
 is a plain SQLite file, safe to read from outside this project.
@@ -141,7 +140,7 @@ is a plain SQLite file, safe to read from outside this project.
 Inspect the last 10 recorded prints:
 
 ```bash
-sqlite3 ~/projects/_shared/print-outcomes/outcomes.db \
+sqlite3 ~/.orcaslicer-mcp/outcomes/outcomes.db \
   'select gcode_filename,result,filament_g,human_verdict from prints order by id desc limit 10'
 ```
 
