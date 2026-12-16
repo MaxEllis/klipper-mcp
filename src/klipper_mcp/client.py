@@ -2,9 +2,10 @@
 from __future__ import annotations
 import asyncio
 from pathlib import Path
+from urllib.parse import quote
 import httpx
 from .config import Config
-from .errors import NotReachable, error_from_status
+from .errors import NoReply, NotReachable, error_from_status
 
 
 # Process-wide memory of which URL last answered, keyed by the configured primary URL.
@@ -12,6 +13,11 @@ from .errors import NotReachable, error_from_status
 # failure (connect timeout) before reaching the fallback IP. Cleared when the remembered
 # URL stops answering, so a printer that moves back to its mDNS name is re-learned.
 _LEARNED: dict[str, str] = {}
+
+# Errors raised before any byte of the request left this machine. Only these are safe to retry
+# on the other URL for a request that changes something: after a read timeout the printer may
+# already be running the command (Moonraker holds a gcode/script reply until the macro ends).
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 class MoonrakerClient:
@@ -43,9 +49,22 @@ class MoonrakerClient:
         return None
 
     async def _request(self, method: str, path: str, *, params=None, files=None, data=None):
+        resp = await self._raw(method, path, params=params, files=files, data=data)
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        return body.get("result") if isinstance(body, dict) else body
+
+    async def _raw(self, method: str, path: str, *, params=None, files=None, data=None) -> httpx.Response:
         try:
             resp = await self._http.request(method, self._base + path, params=params, files=files, data=data)
         except httpx.TransportError as e:
+            if method != "GET" and not isinstance(e, _NOT_SENT):
+                # The request went out. Moonraker answered the connection, so it is not a dead URL,
+                # and sending the request again could run the command twice.
+                raise NoReply(f"Moonraker at {self._base} got the request but sent no reply "
+                              f"({type(e).__name__}). The printer may still be running it.") from e
             # mDNS can fail while the wired IP still answers (or the reverse): try each configured
             # URL once per client, remember the one that answers, forget it if nothing does.
             nxt = self._next_base()
@@ -53,15 +72,15 @@ class MoonrakerClient:
                 _LEARNED.pop(self._cfg.base_url, None)
                 raise NotReachable(f"Moonraker not reachable at {self._base}: {e}") from e
             self._base = nxt
-            return await self._request(method, path, params=params, files=files, data=data)
+            return await self._raw(method, path, params=params, files=files, data=data)
         _LEARNED[self._cfg.base_url] = self._base
-        try:
-            body = resp.json()
-        except ValueError:
-            body = {}
         if resp.status_code >= 400:
+            try:
+                body = resp.json()
+            except ValueError:
+                body = {}
             raise error_from_status(resp.status_code, body)
-        return body.get("result") if isinstance(body, dict) else body
+        return resp
 
     # --- read ---
     async def server_info(self) -> dict:
@@ -88,7 +107,43 @@ class MoonrakerClient:
     async def files_list(self, root: str = "gcodes") -> list[dict]:
         return await self._request("GET", "/server/files/list", params={"root": root}) or []
 
+    async def objects_list(self) -> list[str]:
+        return (await self._request("GET", "/printer/objects/list") or {}).get("objects", [])
+
+    async def gcode_store(self, count: int) -> list[dict]:
+        return (await self._request("GET", "/server/gcode_store", params={"count": count}) or {}).get("gcode_store", [])
+
+    async def power_devices(self) -> list[dict]:
+        return (await self._request("GET", "/machine/device_power/devices") or {}).get("devices", [])
+
+    async def webcams(self) -> list[dict]:
+        return (await self._request("GET", "/server/webcams/list") or {}).get("webcams", [])
+
+    async def file_text(self, root: str, path: str) -> str:
+        """A file's text from a Moonraker root. Moonraker sends the file itself, not a JSON envelope."""
+        resp = await self._raw("GET", f"/server/files/{root}/{quote(path)}")
+        return resp.text
+
+    async def fetch_url(self, url: str) -> tuple[bytes, str]:
+        """GET an absolute URL (a camera snapshot), returning (body, content type)."""
+        try:
+            resp = await self._http.get(url)
+        except httpx.TransportError as e:
+            raise NotReachable(f"{url} did not answer: {e}") from e
+        if resp.status_code >= 400:
+            raise error_from_status(resp.status_code, {})
+        return resp.content, resp.headers.get("content-type", "")
+
     # --- write ---
+    async def file_copy(self, source: str, dest: str) -> dict:
+        return await self._request("POST", "/server/files/copy", data={"source": source, "dest": dest})
+
+    async def upload_text(self, root: str, path: str, text: str) -> dict:
+        folder, _, name = path.rpartition("/")
+        return await self._request("POST", "/server/files/upload",
+                                   files={"file": (name, text.encode(), "application/octet-stream")},
+                                   data={"root": root, "path": folder})
+
     async def upload_gcode(self, local_path: str, filename: str) -> dict:
         # httpx streams a file object synchronously while encoding the multipart body, which
         # would block the event loop for a large gcode; read it on a worker thread instead.

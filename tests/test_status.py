@@ -40,3 +40,22 @@ def test_missing_objects_do_not_crash():
 
 def test_status_objects_include_webhooks():
     assert "webhooks" in STATUS_OBJECTS and "print_stats" in STATUS_OBJECTS
+
+
+def test_multi_tool_printer_reports_every_extruder_and_the_active_one():
+    raw = dict(RAW, extruder1={"temperature": 210.04, "target": 210.0, "pressure_advance": 0.03},
+               extruder2={}, toolhead=dict(RAW["toolhead"], extruder="extruder1"),
+               idle_timeout={"state": "Printing"})
+    s = summarize_status(raw)
+    assert s["temps"]["extruder1"] == {"actual": 210.0, "target": 210.0}
+    assert "extruder2" not in s["temps"]  # Klipper answers an object it doesn't have with {}
+    assert s["active_extruder"] == "extruder1"
+    assert s["pressure_advance"] == 0.03
+    assert s["pressure_advance_by_extruder"] == {"extruder": 0.045, "extruder1": 0.03}
+    assert s["busy"] is True
+
+
+def test_single_extruder_printer_has_no_multi_tool_fields():
+    s = summarize_status(RAW)
+    assert "active_extruder" not in s and set(s["temps"]) == {"extruder", "bed"}
+    assert s["busy"] is False

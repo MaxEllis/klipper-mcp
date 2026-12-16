@@ -1,7 +1,7 @@
 import httpx, respx, pytest
 from klipper_mcp.client import MoonrakerClient
 from klipper_mcp.config import Config
-from klipper_mcp.errors import NotReachable, BadRequest
+from klipper_mcp.errors import NotReachable, BadRequest, NoReply
 
 B = "http://x:7125"
 FB = "http://fb:7125"
@@ -169,3 +169,43 @@ async def test_upload_reads_the_file_off_the_event_loop(tmp_path, monkeypatch):
     assert out["item"]["path"] == "big.gcode"
     assert calls, "file read must be handed to a worker thread, not done on the loop"
     assert b"G1 X0\n" * 10_000 in route.calls.last.request.content
+
+
+@respx.mock
+async def test_read_timeout_on_a_command_is_no_reply_and_never_resent_on_the_fallback():
+    # A long macro holds Moonraker's reply past our timeout. Retrying on the fallback URL would
+    # run it a second time.
+    primary = respx.post(url__regex=rf"{B}/printer/gcode/script.*").mock(side_effect=httpx.ReadTimeout("slow"))
+    fallback = respx.post(url__regex=rf"{FB}/printer/gcode/script.*").mock(
+        return_value=httpx.Response(200, json={"result": "ok"}))
+    async with MoonrakerClient(_cfg(fallback=FB)) as c:
+        with pytest.raises(NoReply):
+            await c.gcode_script("G28")
+    assert primary.call_count == 1 and not fallback.called
+
+
+@respx.mock
+async def test_command_that_never_connected_still_fails_over():
+    respx.post(url__regex=rf"{B}/printer/gcode/script.*").mock(side_effect=httpx.ConnectError("dns"))
+    fallback = respx.post(url__regex=rf"{FB}/printer/gcode/script.*").mock(
+        return_value=httpx.Response(200, json={"result": "ok"}))
+    async with MoonrakerClient(_cfg(fallback=FB)) as c:
+        assert await c.gcode_script("G28") == "ok"
+    assert fallback.call_count == 1
+
+
+@respx.mock
+async def test_read_timeout_on_a_read_still_fails_over():
+    respx.get(f"{B}/printer/info").mock(side_effect=httpx.ReadTimeout("slow"))
+    respx.get(f"{FB}/printer/info").mock(return_value=httpx.Response(200, json={"result": {"state": "ready"}}))
+    async with MoonrakerClient(_cfg(fallback=FB)) as c:
+        assert (await c.printer_info())["state"] == "ready"
+
+
+@respx.mock
+async def test_file_text_returns_the_raw_file_and_quotes_the_path():
+    route = respx.get(f"{B}/server/files/config/my%20macros.cfg").mock(
+        return_value=httpx.Response(200, text="[gcode_macro HI]\n"))
+    async with MoonrakerClient(_cfg()) as c:
+        assert await c.file_text("config", "my macros.cfg") == "[gcode_macro HI]\n"
+    assert route.called

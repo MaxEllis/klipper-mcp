@@ -13,6 +13,13 @@ class NotReachable(ApiError):
     pass
 
 
+class NoReply(ApiError):
+    """The request reached Moonraker but no reply came back (read timeout or dropped connection).
+
+    The printer may still be acting on it (a long macro such as homing holds the reply until it
+    finishes), so a caller must check the printer's state instead of sending the request again."""
+
+
 class BadRequest(ApiError):
     pass
 
