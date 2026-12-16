@@ -161,3 +161,14 @@ async def test_write_config_file_in_a_subfolder_uploads_with_the_folder_as_path(
     assert out["ok"] and out["backup"] is None
     body = up.calls.last.request.content
     assert b'filename="park.cfg"' in body and b"macros" in body
+
+
+@respx.mock
+async def test_wait_until_idle_is_not_idle_when_klipper_is_shut_down(monkeypatch):
+    _env(monkeypatch)
+    respx.get(url__regex=rf"{B}/printer/objects/query.*").mock(return_value=httpx.Response(200, json={"result": {"status": {
+        "webhooks": {"state": "shutdown", "state_message": "Lost communication with MCU 'mcu'"},
+        "print_stats": {"state": "complete"}, "idle_timeout": {"state": "Idle"}}}}))
+    respx.get(url__regex=rf"{B}/server/gcode_store.*").mock(return_value=httpx.Response(200, json={"result": {"gcode_store": []}}))
+    out = await srv.wait_until_idle(30)
+    assert out["idle"] is False and out["klippy_state"] == "shutdown" and "MCU" in out["note"]

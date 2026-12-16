@@ -333,19 +333,25 @@ async def wait_until_idle(timeout_s: float = 120) -> dict:
     """Wait until Klipper has finished the commands it is running (homing, a calibration macro,
     a command whose reply was lost), then return the status and the last console lines. Doesn't wait
     for a print to end: a print keeps Klipper busy for hours, so this returns at once when one is
-    running. Read-only."""
+    running. It also returns at once when Klipper is not ready (shut down, error): idle is then
+    false and `note` says why. Read-only."""
     try:
         deadline = time.monotonic() + max(1.0, min(timeout_s, 600))
         async with _client() as c:
             while True:
                 st = summarize_status(await c.objects_query(STATUS_OBJECTS))
                 printing = st["job"]["state"] in ("printing", "paused")
-                if printing or not st["busy"] or time.monotonic() >= deadline:
+                ready = st["klippy"]["state"] == "ready"
+                if printing or not ready or not st["busy"] or time.monotonic() >= deadline:
                     break
                 await asyncio.sleep(1.0)
             console = await c.gcode_store(10)
-        return {"idle": not st["busy"], "print_running": printing, "status": st,
-                "console": [_console_line(e) for e in console]}
+        out = {"idle": ready and not st["busy"], "print_running": printing, "klippy_state": st["klippy"]["state"],
+               "status": st, "console": [_console_line(e) for e in console]}
+        if not ready:
+            out["note"] = (f"Klipper is {st['klippy']['state']}, not ready: {st['klippy']['message']} "
+                           "Nothing runs until it is ready again (firmware_restart, after fixing the cause).")
+        return out
     except ApiError as e:
         return _err(e)
 

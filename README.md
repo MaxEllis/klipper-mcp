@@ -49,7 +49,7 @@ in klipper-mcp.
 - `get_console` - the console, as Mainsail or Fluidd show it: the commands sent and what Klipper
   answered.
 - `wait_until_idle` - waits until Klipper has finished what it is running, such as homing or a
-  calibration macro. It returns at once while a print is running.
+  calibration macro. It returns at once while a print is running, or when Klipper isn't ready.
 - `get_printer_sensors` - every heater, temperature sensor, fan and filament sensor, by name.
 - `get_bed_mesh` - the loaded mesh, with its lowest point, highest point and spread.
 - `get_power_devices` - the power devices Moonraker controls and their state. It never switches
