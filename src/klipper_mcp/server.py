@@ -1,14 +1,19 @@
 from __future__ import annotations
 from pathlib import Path
+import asyncio
+import difflib
+import re
+import time
 import importlib.metadata
-from mcp.server.mcpserver import MCPServer
+from urllib.parse import quote, urlsplit
+from mcp.server.mcpserver import Image, MCPServer
 from mcp.types import ToolAnnotations
 from .config import load_config
 from .client import MoonrakerClient
-from .errors import ApiError, Refused, PrinterNotReady
+from .errors import ApiError, NoReply, NotFound, Refused, PrinterNotReady
 from . import gate
 from . import outcomes
-from .status import summarize_status, STATUS_OBJECTS
+from .status import summarize_status, STATUS_OBJECTS, _r
 
 try:
     _VERSION = importlib.metadata.version("klipper-mcp")
@@ -25,6 +30,10 @@ def _client() -> MoonrakerClient:
 
 
 def _err(e: ApiError) -> dict:
+    if isinstance(e, NoReply):
+        return {"error": str(e), "sent_no_reply": True,
+                "next": ("Don't send it again. Check get_printer_status, or call wait_until_idle "
+                         "to wait for the printer to finish.")}
     return {"error": str(e)}
 
 
@@ -96,7 +105,8 @@ async def list_gcode_files(limit: int = 50) -> dict:
         return _err(e)
 
 
-_HEATERS = {"extruder": "extruder", "bed": "heater_bed", "heater_bed": "heater_bed"}
+_HEATERS = {"bed": "heater_bed", "heater_bed": "heater_bed"}
+_EXTRUDER = re.compile(r"extruder\d*")
 _GCODE_SUFFIXES = {".gcode", ".gco", ".g", ".ufp"}
 
 
@@ -114,18 +124,24 @@ def _job_preview(st: dict) -> dict:
 
 @mcp.tool()
 async def set_temperature(heater: str, target: float, confirm: bool = False) -> dict:
-    """Set a heater target. heater: 'extruder' or 'bed'. Hard ceilings: extruder 300C, bed 110C.
+    """Set a heater target. heater: 'extruder', 'bed', or on a multi-tool printer another extruder
+    by its Klipper name ('extruder1', 'extruder2', ...). Hard ceilings: extruder 300C, bed 110C.
     Refused unless Klipper is ready. TWO-PHASE: without confirm=true this returns a preview and
     changes nothing; ask the user, then call again with confirm=true."""
     try:
-        h = _HEATERS.get(heater)
+        h = heater if _EXTRUDER.fullmatch(heater or "") else _HEATERS.get(heater)
         if not h:
-            return {"error": f"unknown heater '{heater}' (use 'extruder' or 'bed')"}
-        gate.check_bounds(**({"extruder_c": target} if h == "extruder" else {"bed_c": target}))
+            return {"error": f"unknown heater '{heater}' (use 'extruder', 'extruder1', ... or 'bed')"}
+        is_extruder = h != "heater_bed"
+        gate.check_bounds(**({"extruder_c": target} if is_extruder else {"bed_c": target}))
         gcode = f"SET_HEATER_TEMPERATURE HEATER={h} TARGET={float(target):g}"
         async with _client() as c:
             _, st = await _ready_and_status(c)
-            cur = st["temps"]["extruder" if h == "extruder" else "bed"]["actual"]
+            temps = st["temps"].get(h if is_extruder else "bed")
+            if temps is None:
+                return {"error": f"this printer has no '{h}'",
+                        "extruders": [n for n in st["temps"] if n != "bed"]}
+            cur = temps["actual"]
             if not confirm:
                 return gate.confirm_required("set_temperature", {"heater": h, "target_c": target,
                                                                  "current_c": cur, "gcode": gcode})
@@ -195,6 +211,8 @@ async def tune_live(pressure_advance: float | None = None, z_offset: float | Non
             for i, line in enumerate(lines):
                 try:
                     await c.gcode_script(line)
+                except NoReply as e:
+                    return {**_err(e), "sent": lines[:i], "no_reply_for": line, "not_sent": lines[i + 1:]}
                 except ApiError as e:
                     return {"error": str(e), "sent": lines[:i], "not_sent": lines[i:]}
         return {"ok": True, "action": "tune_live", "sent": lines}
@@ -287,16 +305,273 @@ async def start_print(path: str, confirm: bool = False) -> dict:
             if not confirm:
                 return gate.confirm_required("start_print", preview)
             if is_local:
-                await c.upload_gcode(str(local), filename)
                 try:
-                    await c.print_start(filename)
-                except ApiError as e:
-                    return {"error": str(e), "uploaded": True, "filename": filename}
-            else:
+                    await c.upload_gcode(str(local), filename)
+                except NoReply as e:
+                    # The upload may have finished on the printer. Say what is there; don't start.
+                    there = filename in {f.get("path") for f in await c.files_list("gcodes")}
+                    return {**_err(e), "filename": filename, "file_on_printer": there, "started": False,
+                            "next": "Nothing was started. If file_on_printer is true, start_print can start it by name."}
+            try:
                 await c.print_start(filename)
+            except NoReply as e:
+                st = summarize_status(await c.objects_query(STATUS_OBJECTS))
+                return {**_err(e), "filename": filename, "uploaded": is_local,
+                        "started": st["job"]["state"] in ("printing", "paused"), "job": _job_preview(st)}
+            except ApiError as e:
+                if not is_local:
+                    raise
+                return {"error": str(e), "uploaded": True, "filename": filename}
         return {"ok": True, "action": "start_print", "filename": filename, "uploaded": is_local,
                 "overwrites_existing": overwrites_existing}
     except (PrinterNotReady, ApiError) as e:
+        return _err(e)
+
+
+@mcp.tool()
+async def wait_until_idle(timeout_s: float = 120) -> dict:
+    """Wait until Klipper has finished the commands it is running (homing, a calibration macro,
+    a command whose reply was lost), then return the status and the last console lines. Doesn't wait
+    for a print to end: a print keeps Klipper busy for hours, so this returns at once when one is
+    running. It also returns at once when Klipper is not ready (shut down, error): idle is then
+    false and `note` says why. Read-only."""
+    try:
+        deadline = time.monotonic() + max(1.0, min(timeout_s, 600))
+        async with _client() as c:
+            while True:
+                st = summarize_status(await c.objects_query(STATUS_OBJECTS))
+                printing = st["job"]["state"] in ("printing", "paused")
+                ready = st["klippy"]["state"] == "ready"
+                if printing or not ready or not st["busy"] or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(1.0)
+            console = await c.gcode_store(10)
+        out = {"idle": ready and not st["busy"], "print_running": printing, "klippy_state": st["klippy"]["state"],
+               "status": st, "console": [_console_line(e) for e in console]}
+        if not ready:
+            out["note"] = (f"Klipper is {st['klippy']['state']}, not ready: {st['klippy']['message']} "
+                           "Nothing runs until it is ready again (firmware_restart, after fixing the cause).")
+        return out
+    except ApiError as e:
+        return _err(e)
+
+
+def _console_line(e: dict) -> str:
+    # gcode_store entries: {"message", "time", "type": "command" | "response"}. Commands get a "> ".
+    return ("> " if e.get("type") == "command" else "") + str(e.get("message", ""))
+
+
+@mcp.tool()
+async def get_console(count: int = 50) -> dict:
+    """The printer's console, oldest first: the commands sent to Klipper ("> " in front) and what
+    it answered, the way Mainsail or Fluidd show it. Use it to see why a macro failed or what a
+    command printed. Read-only."""
+    try:
+        async with _client() as c:
+            lines = [_console_line(e) for e in await c.gcode_store(max(1, min(count, 500)))]
+        return {"count": len(lines), "lines": lines}
+    except ApiError as e:
+        return _err(e)
+
+
+@mcp.tool()
+async def get_bed_mesh() -> dict:
+    """The bed mesh Klipper is using now: profile name, the probed grid (rows front to back, values in
+    mm) and its lowest point, highest point and spread. A spread over about 0.3 mm points at a warped
+    or badly trammed bed. Read-only."""
+    try:
+        async with _client() as c:
+            mesh = (await c.objects_query(["bed_mesh"])).get("bed_mesh") or {}
+        grid = mesh.get("probed_matrix") or []
+        flat = [float(v) for row in grid for v in row]
+        if not flat or flat == [0.0]:
+            return {"loaded": False, "profile": mesh.get("profile_name") or None,
+                    "profiles": sorted((mesh.get("profiles") or {}).keys()),
+                    "note": "No mesh is loaded. Load one with BED_MESH_PROFILE LOAD=<name> or probe with BED_MESH_CALIBRATE."}
+        return {"loaded": True, "profile": mesh.get("profile_name") or None,
+                "profiles": sorted((mesh.get("profiles") or {}).keys()),
+                "mesh_min": mesh.get("mesh_min"), "mesh_max": mesh.get("mesh_max"),
+                "lowest_mm": round(min(flat), 3), "highest_mm": round(max(flat), 3),
+                "spread_mm": round(max(flat) - min(flat), 3),
+                "probed_matrix": [[round(float(v), 3) for v in row] for row in grid]}
+    except ApiError as e:
+        return _err(e)
+
+
+@mcp.tool()
+async def get_power_devices() -> dict:
+    """The power devices Moonraker controls (smart plugs, relays, GPIO), each with its state.
+    Read-only: this never switches one."""
+    try:
+        async with _client() as c:
+            devs = await c.power_devices()
+        return {"count": len(devs), "devices": [{"name": d.get("device"), "state": d.get("status"),
+                                                 "type": d.get("type"),
+                                                 "locked_while_printing": d.get("locked_while_printing")}
+                                                for d in devs]}
+    except NotFound:
+        return {"count": 0, "devices": [], "note": "Moonraker has no [power] section configured."}
+    except ApiError as e:
+        return _err(e)
+
+
+# Object kinds get_printer_sensors reports. Klipper names each one "<kind> <name>", or just <kind>.
+_SENSOR_KINDS = ("extruder", "heater_bed", "heater_generic", "temperature_sensor", "temperature_fan",
+                 "fan", "heater_fan", "controller_fan", "fan_generic", "filament_switch_sensor",
+                 "filament_motion_sensor", "tmc2240")  # the TMC2240 is the driver that reports its temperature
+
+
+def _sensor_entry(st: dict) -> dict:
+    out: dict = {}
+    if "temperature" in st:
+        out["temp_c"] = _r(st.get("temperature"), 1)
+    if st.get("target") is not None:
+        out["target_c"] = _r(st["target"], 1)
+    if "power" in st:
+        out["power_percent"] = None if st["power"] is None else int(round(float(st["power"]) * 100))
+    if "speed" in st:
+        out["speed_percent"] = None if st["speed"] is None else int(round(float(st["speed"]) * 100))
+    if st.get("rpm") is not None:
+        out["rpm"] = int(st["rpm"])
+    if "filament_detected" in st:
+        out["filament_detected"] = st["filament_detected"]
+        out["enabled"] = st.get("enabled")
+    return out
+
+
+@mcp.tool()
+async def get_printer_sensors() -> dict:
+    """Every heater, temperature sensor, fan and filament sensor Klipper knows, by its config name:
+    temperature and target, heater power, fan speed and rpm, whether a filament sensor sees filament.
+    Wider than get_printer_status, for chamber, MCU and driver temperatures. Read-only."""
+    try:
+        async with _client() as c:
+            names = [n for n in await c.objects_list() if n.split(" ", 1)[0] in _SENSOR_KINDS]
+            st = await c.objects_query([quote(n) for n in names]) if names else {}
+        return {"sensors": {n: _sensor_entry(st.get(n) or {}) for n in names}}
+    except ApiError as e:
+        return _err(e)
+
+
+@mcp.tool()
+async def query_objects(names: list[str] | None = None) -> dict:
+    """Raw Klipper object state, as Moonraker gives it, for anything the other tools don't cover
+    (a macro's variables as 'gcode_macro NAME', 'probe', 'exclude_object', ...). With no names it
+    lists the objects this printer has. Read-only."""
+    try:
+        async with _client() as c:
+            if not names:
+                return {"objects": await c.objects_list()}
+            return {"status": await c.objects_query([quote(n) for n in names])}
+    except ApiError as e:
+        return _err(e)
+
+
+def _snapshot_url(base: str, cam: dict) -> str | None:
+    url = (cam.get("snapshot_url") or "").strip()
+    if not url:
+        return None
+    if url.startswith("/"):
+        # Relative to the web interface, which normally runs on the same host on the default port.
+        parts = urlsplit(base)
+        return f"{parts.scheme}://{parts.hostname}{url}"
+    return url
+
+
+@mcp.tool()
+async def get_camera_snapshot(camera: str | None = None):
+    """A still image from a printer camera that Moonraker knows (the webcams set up in Mainsail,
+    Fluidd or moonraker.conf). camera: its name; the first enabled one by default. Use it to look
+    at a print in progress or the bed before starting. Read-only."""
+    try:
+        async with _client() as c:
+            cams = [w for w in await c.webcams() if w.get("enabled", True)]
+            if not cams:
+                return {"error": "no_camera", "detail": "Moonraker lists no enabled webcam."}
+            cam = next((w for w in cams if w.get("name") == camera), None) if camera else cams[0]
+            if cam is None:
+                return {"error": "unknown_camera", "cameras": [w.get("name") for w in cams]}
+            url = _snapshot_url(c.base_url, cam)
+            if not url:
+                return {"error": "no_snapshot_url", "camera": cam.get("name"),
+                        "detail": "This camera only has a stream URL, no snapshot URL."}
+            data, ctype = await c.fetch_url(url)
+        fmt = "png" if "png" in ctype else "jpeg"
+        return Image(data=data, format=fmt)
+    except ApiError as e:
+        return _err(e)
+
+
+# Config files: write only text files under Moonraker's 'config' root. Each write first copies the
+# old file next to it, so a bad edit can be put back by hand.
+_CONFIG_SUFFIXES = {".cfg", ".conf", ".json", ".txt", ".ini", ".yaml", ".yml"}
+
+
+def _config_path_ok(path: str) -> str | None:
+    if not path or path.startswith("/") or ".." in Path(path).parts:
+        return "path must be relative to the config folder, without '..'"
+    if Path(path).suffix.lower() not in _CONFIG_SUFFIXES:
+        return f"only text config files ({', '.join(sorted(_CONFIG_SUFFIXES))})"
+    return None
+
+
+@mcp.tool()
+async def list_config_files() -> dict:
+    """The files in the printer's config folder (printer.cfg, its includes, moonraker.conf, ...),
+    with size and time changed. Read-only."""
+    try:
+        async with _client() as c:
+            files = await c.files_list("config")
+        files = sorted(files, key=lambda f: f.get("path", ""))
+        return {"count": len(files), "files": [{"path": f.get("path"), "size": f.get("size"),
+                                                 "modified": f.get("modified")} for f in files]}
+    except ApiError as e:
+        return _err(e)
+
+
+@mcp.tool()
+async def read_config_file(path: str) -> dict:
+    """The text of one file in the printer's config folder, e.g. 'printer.cfg'. Read-only."""
+    if bad := _config_path_ok(path):
+        return {"error": bad}
+    try:
+        async with _client() as c:
+            return {"path": path, "text": await c.file_text("config", path)}
+    except ApiError as e:
+        return _err(e)
+
+
+@mcp.tool()
+async def write_config_file(path: str, text: str, confirm: bool = False) -> dict:
+    """Replace the text of a file in the printer's config folder. Before writing it copies the old
+    file to '<path>.<time>.bak' in the same folder. Klipper only reads the new text at its next
+    restart: this tool doesn't restart it (use firmware_restart, or send RESTART). A new file is
+    written as is. TWO-PHASE: without confirm=true this returns a preview (a diff against the
+    current file) and changes nothing; ask the user, then call again with confirm=true."""
+    if bad := _config_path_ok(path):
+        return {"error": bad}
+    try:
+        async with _client() as c:
+            try:
+                old = await c.file_text("config", path)
+            except NotFound:
+                old = None
+            diff = "".join(difflib.unified_diff((old or "").splitlines(keepends=True),
+                                                text.splitlines(keepends=True),
+                                                fromfile=f"{path} (now)", tofile=f"{path} (new)"))
+            if not confirm:
+                return gate.confirm_required("write_config_file", {
+                    "path": path, "new_file": old is None, "diff": diff or "(no change)"})
+            if old == text:
+                return {"ok": True, "action": "write_config_file", "path": path, "changed": False}
+            backup = None
+            if old is not None:
+                backup = f"{path}.{time.strftime('%Y%m%d-%H%M%S')}.bak"
+                await c.file_copy(f"config/{path}", f"config/{backup}")
+            await c.upload_text("config", path, text)
+        return {"ok": True, "action": "write_config_file", "path": path, "changed": True, "backup": backup,
+                "note": "Klipper uses the new text after its next restart."}
+    except ApiError as e:
         return _err(e)
 
 
@@ -324,6 +599,16 @@ _TOOL_ANNOTATIONS: dict[str, tuple[str, bool, bool]] = {
     "emergency_stop": ("Emergency stop", False, True),
     "start_print": ("Start print (upload + start)", False, True),
     "record_verdict": ("Record print verdict", False, False),
+    "wait_until_idle": ("Wait until Klipper is idle", True, False),
+    "get_console": ("Get printer console", True, False),
+    "get_bed_mesh": ("Get bed mesh", True, False),
+    "get_power_devices": ("List power devices", True, False),
+    "get_printer_sensors": ("Get all sensors", True, False),
+    "query_objects": ("Query Klipper objects", True, False),
+    "get_camera_snapshot": ("Get camera snapshot", True, False),
+    "list_config_files": ("List config files", True, False),
+    "read_config_file": ("Read config file", True, False),
+    "write_config_file": ("Write config file (with backup)", False, True),
 }
 
 

@@ -4,7 +4,8 @@ Watch and drive a Klipper 3D printer through Moonraker from Claude or any MCP cl
 remember how every print actually turned out.
 
 It talks to Moonraker's HTTP and websocket APIs, so it works with any printer Moonraker
-already manages. It does not talk to the printer directly and it does not touch a camera.
+already manages. It does not talk to the printer directly. It can take a still from a camera
+Moonraker knows, but it never streams video.
 
 ## Install
 
@@ -45,6 +46,21 @@ in klipper-mcp.
 - `list_print_history` - recent jobs from Moonraker history: result, duration, filament grams,
   layer height, filament preset.
 - `list_gcode_files` - files staged on the printer, newest first.
+- `get_console` - the console, as Mainsail or Fluidd show it: the commands sent and what Klipper
+  answered.
+- `wait_until_idle` - waits until Klipper has finished what it is running, such as homing or a
+  calibration macro. It returns at once while a print is running, or when Klipper isn't ready.
+- `get_printer_sensors` - every heater, temperature sensor, fan and filament sensor, by name.
+- `get_bed_mesh` - the loaded mesh, with its lowest point, highest point and spread.
+- `get_power_devices` - the power devices Moonraker controls and their state. It never switches
+  one.
+- `get_camera_snapshot` - a still from a camera Moonraker knows.
+- `query_objects` - raw Klipper object state for anything the other tools don't cover. With no
+  names it lists the objects.
+- `list_config_files`, `read_config_file` - the files in the printer's config folder.
+
+On a printer with more than one extruder, `get_printer_status` lists each one (`extruder1`,
+`extruder2`, ...), says which is active, and gives each one's pressure advance.
 
 ### Control (two-phase, gated)
 
@@ -54,7 +70,8 @@ would send, and the printer's current relevant values. The tool must be called a
 `confirm=true` to actually act. This gate is enforced by the server itself, not by the MCP
 client, because a client can run with permission prompts turned off - see `src/klipper_mcp/gate.py`.
 
-- `set_temperature` - set an extruder or bed heater target. Fixed ceilings: extruder 300C, bed
+- `set_temperature` - set an extruder or bed heater target. A second extruder goes by its
+  Klipper name, such as `extruder1`. Fixed ceilings: extruder 300C, bed
   110C. Klipper still refuses anything above the `max_temp` in your `printer.cfg`. Refused if
   Klipper is not in the `ready` state.
 - `pause_print`, `resume_print`, `cancel_print` - job control. `cancel_print` is irreversible.
@@ -72,6 +89,15 @@ client, because a client can run with permission prompts turned off - see `src/k
   also exists as a local file in this server's working directory is treated as local and
   uploaded; the preview's `upload_needed` and `overwrites_existing` fields show which. Refused
   unless Klipper is ready and idle.
+- `write_config_file` - replace a file in the printer's config folder. The preview is a diff.
+  The old file is copied to `<name>.<time>.bak` first. Klipper reads the new file at its next
+  restart; this tool doesn't restart it.
+
+A command can take longer than `MOONRAKER_TIMEOUT`. Homing does, and so does a long macro,
+because Moonraker answers only once the command is done. When the answer doesn't come, the
+tool says the command was sent with no reply and tells you to check the printer. It never
+sends the command again, and it doesn't try the fallback address for it either, since that
+could run the command twice. A read that times out still tries the fallback address.
 
 `emergency_stop` is the one exception: it acts immediately, with no preview and no `confirm`
 argument, because a confirmation round-trip would defeat the point of an emergency stop. It

@@ -1,6 +1,15 @@
 # Changelog
 
 ## [Unreleased]
+### Fixed
+- A command whose reply was lost is no longer sent again. A read timeout on a command (homing, a long macro) used to count as an unreachable printer, so the client sent the same command to `MOONRAKER_FALLBACK_URL` and the printer could run it twice. Now the tool says the command was sent with no reply and that it should not be resent. Only a command that never connected tries the fallback address. Reads still try it after any failure.
+- `start_print` with a lost reply checks what happened. After a lost upload it says whether the file is on the printer and starts nothing. After a lost start it says whether the print is running.
+### Added
+- `wait_until_idle` waits for Klipper to finish what it is running, then gives the status and the last console lines.
+- Read tools: `get_console`, `get_printer_sensors`, `get_bed_mesh`, `get_power_devices`, `get_camera_snapshot`, `query_objects`, `list_config_files` and `read_config_file`.
+- `write_config_file` replaces a file in the config folder after a confirmed diff preview, and keeps a timestamped copy of the old file.
+- Multi-extruder printers: `get_printer_status` lists every extruder, the active one and each one's pressure advance, and `set_temperature` takes `extruder1`, `extruder2` and so on.
+- `get_printer_status` has `busy`, which is true while Klipper is still running commands.
 ### Changed
 - `httpx` is now capped below 1.0. Its 1.0 pre-releases have no `AsyncClient`, so an install that resolved one (for example with pre-releases allowed) failed on the first printer call; the cap keeps a future 1.0 release from doing the same to fresh installs.
 - `src/klipper_mcp/outcomes.py` is re-copied from orcaslicer-mcp, which now owns the outcome-store schema. Schema v2 adds the `failure_reason`, `est_time_s` and `est_filament_g` columns; they are added on the first write, and older readers keep working.
