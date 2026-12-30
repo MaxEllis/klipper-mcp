@@ -7,7 +7,7 @@ import websockets
 from .client import MoonrakerClient
 from .config import load_config
 from .errors import NotConfigured
-from . import notify, outcomes
+from . import outcomes
 
 log = logging.getLogger("klipper_mcp.capture")
 
@@ -107,24 +107,6 @@ async def _after_disconnect(delay: float) -> float:
 
 async def run(stop: asyncio.Event | None = None) -> None:
     cfg = load_config()
-    ntfy = notify.load()
-
-    async def share(row_id: int) -> None:
-        """A tapped verdict also goes to Moonraker's database, for orcaslicer-mcp on another computer."""
-        row = outcomes.get(row_id) or {}
-        if row.get("job_id"):
-            async with MoonrakerClient(cfg) as c:
-                await c.store_verdict(row["job_id"], row["human_verdict"])
-
-    listener = asyncio.create_task(notify.listen(ntfy, share)) if ntfy else None
-    try:
-        await _run(cfg, ntfy, stop)
-    finally:
-        if listener:
-            listener.cancel()
-
-
-async def _run(cfg, ntfy: notify.Ntfy | None, stop: asyncio.Event | None) -> None:
     delay = 2.0
     last_err: str | None = None
     while not (stop and stop.is_set()):
@@ -142,9 +124,7 @@ async def _run(cfg, ntfy: notify.Ntfy | None, stop: asyncio.Event | None) -> Non
                                                      "type": "agent", "url": "https://github.com/MaxEllis/klipper-mcp"},
                                           "id": 1}))
                 async for raw in ws:
-                    rid = handle_message(raw, cfg.printer_id)
-                    if rid is not None and ntfy:  # live finishes only: the catch-up never sends old news
-                        await notify.announce(ntfy, rid)
+                    handle_message(raw, cfg.printer_id)
             # The websocket closed without raising (e.g. a clean server-side close,
             # code 1000 on a Moonraker restart). Falling out of the read loop is still
             # a disconnect -- never spin straight back into reconnecting.
