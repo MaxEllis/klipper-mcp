@@ -7,7 +7,7 @@ import websockets
 from .client import MoonrakerClient
 from .config import load_config
 from .errors import NotConfigured
-from . import outcomes
+from . import notify, outcomes
 
 log = logging.getLogger("klipper_mcp.capture")
 
@@ -107,6 +107,16 @@ async def _after_disconnect(delay: float) -> float:
 
 async def run(stop: asyncio.Event | None = None) -> None:
     cfg = load_config()
+    ntfy = notify.load()
+    listener = asyncio.create_task(notify.listen(ntfy)) if ntfy else None
+    try:
+        await _run(cfg, ntfy, stop)
+    finally:
+        if listener:
+            listener.cancel()
+
+
+async def _run(cfg, ntfy: notify.Ntfy | None, stop: asyncio.Event | None) -> None:
     delay = 2.0
     last_err: str | None = None
     while not (stop and stop.is_set()):
@@ -124,7 +134,9 @@ async def run(stop: asyncio.Event | None = None) -> None:
                                                      "type": "agent", "url": "https://github.com/MaxEllis/klipper-mcp"},
                                           "id": 1}))
                 async for raw in ws:
-                    handle_message(raw, cfg.printer_id)
+                    rid = handle_message(raw, cfg.printer_id)
+                    if rid is not None and ntfy:  # live finishes only: the catch-up never sends old news
+                        await notify.announce(ntfy, rid)
             # The websocket closed without raising (e.g. a clean server-side close,
             # code 1000 on a Moonraker restart). Falling out of the read loop is still
             # a disconnect -- never spin straight back into reconnecting.

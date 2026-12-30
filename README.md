@@ -28,6 +28,8 @@ Environment variables. Only `MOONRAKER_URL` is required; the rest are optional (
 | `MOONRAKER_CONNECT_TIMEOUT` | `3` | Seconds allowed to connect. Kept short so an mDNS name that no longer resolves fails over to the IP in seconds, not after the full request timeout. |
 | `PRINT_OUTCOMES_DIR` | `~/.orcaslicer-mcp/outcomes` | Directory holding `outcomes.db`, the print-outcome store shared with orcaslicer-mcp. |
 | `PRINTER_ID` | the host name in `MOONRAKER_URL` | Tag written on every recorded row. Only matters once a second printer exists. orcaslicer-mcp uses the same rule for its printer address, so both tag a print alike when they point at the same host. |
+| `NTFY_URL` | none | A topic address on an [ntfy](https://ntfy.sh) server, for example `https://ntfy.sh/prints-x7Kq2mB9`. When set, the capture service sends a note to that topic as each print ends and reads the verdict you tap. Unset, nothing is sent anywhere. See "Notes on your phone". |
+| `NTFY_TOKEN` | none | An ntfy access token, for a topic that needs one. |
 
 There is one printer behind this server. If you have more than one, run a separate instance
 per printer with its own `MOONRAKER_URL` and `PRINTER_ID`.
@@ -157,6 +159,26 @@ The unit runs sandboxed: read-only view of the system and home directory except 
 store folder, private `/tmp`, no new privileges, no capabilities, and a `@system-service`
 syscall filter. The service can only write to the folder in `ReadWritePaths=`, and that folder
 must exist before it starts. If you move `PRINT_OUTCOMES_DIR`, move `ReadWritePaths=` with it.
+
+### Notes on your phone
+
+This is off until you set `NTFY_URL`. With it, the capture service sends a note through
+[ntfy](https://ntfy.sh) when a print ends: "Print finished", "Print cancelled" or "Print failed",
+the file name, and how long the job took. A failed print is sent at high priority. The note has
+three buttons: Good, Flawed and Failed. Tapping one stores that word as the print's verdict, the
+same field `record_verdict` writes. A tap only fills an empty verdict, so what you wrote with
+`record_verdict` is never replaced.
+
+To set it up, install the ntfy app, pick a topic name nobody could guess, and subscribe to it in
+the app. Then add `Environment=NTFY_URL=https://ntfy.sh/<your-topic>` to the drop-in and restart
+the service. On ntfy.sh anyone who knows the topic name can read the notes and send a verdict, so
+treat the name like a password. The taps go to a second topic, the same name with `-verdict` on
+the end, which the service reads over an outgoing connection. No port is opened on this machine.
+
+What leaves your network is the file name, the result and the duration of each print, and the
+verdict you tap. To keep those at home, run your own ntfy server and put its address in
+`NTFY_URL`; set `NTFY_TOKEN` if the topic is protected. Only prints that end while the service is
+connected are announced. A print it catches up on after a restart is recorded without a note.
 
 The store is `outcomes.db` in `PRINT_OUTCOMES_DIR`. Without that variable it is in
 `~/.orcaslicer-mcp/outcomes`. orcaslicer-mcp owns the schema: `src/klipper_mcp/outcomes.py` is a
