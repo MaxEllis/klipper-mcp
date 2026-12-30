@@ -1,5 +1,6 @@
 import httpx, respx
 import klipper_mcp.server as srv
+from conftest import confirmed
 from klipper_mcp import outcomes as oc
 
 B = "http://x:7125"
@@ -19,7 +20,7 @@ def _env(m):
 @respx.mock
 async def test_start_print_local_file_previews_then_uploads_and_starts(monkeypatch, tmp_path):
     _env(monkeypatch)
-    p = tmp_path / "cube_PLA_20m.gcode"; p.write_text("G28\n")
+    p = tmp_path / "cube_PLA_20m.gcode"; p.write_bytes(b"G28\n")
     up = respx.post(f"{B}/server/files/upload").mock(return_value=httpx.Response(
         201, json={"result": {"item": {"path": "cube_PLA_20m.gcode", "root": "gcodes"}}}))
     start = respx.post(url__regex=rf"{B}/printer/print/start.*").mock(return_value=httpx.Response(200, json={"result": "ok"}))
@@ -28,7 +29,7 @@ async def test_start_print_local_file_previews_then_uploads_and_starts(monkeypat
     assert prev["preview"]["upload_needed"] is True and prev["preview"]["size_bytes"] == 4
     assert prev["preview"]["overwrites_existing"] is False
     assert not up.called and not start.called
-    out = await srv.start_print(str(p), confirm=True)
+    out = await confirmed(srv.start_print, str(p))
     assert out["ok"] and out["uploaded"] is True and up.called
     assert out["overwrites_existing"] is False
     assert "filename=cube_PLA_20m.gcode" in str(start.calls.last.request.url)
@@ -58,7 +59,7 @@ async def test_start_print_pi_subdirectory_file(monkeypatch):
         200, json={"result": [{"path": "sub/deep.gcode", "modified": 1.0, "size": 5}]}))
     up = respx.post(f"{B}/server/files/upload").mock(return_value=httpx.Response(201, json={"result": {}}))
     start = respx.post(url__regex=rf"{B}/printer/print/start.*").mock(return_value=httpx.Response(200, json={"result": "ok"}))
-    out = await srv.start_print("sub/deep.gcode", confirm=True)
+    out = await confirmed(srv.start_print, "sub/deep.gcode")
     assert out["ok"] and out["filename"] == "sub/deep.gcode" and not up.called
     assert start.calls.last.request.url.params["filename"] == "sub/deep.gcode"
 
@@ -71,7 +72,7 @@ async def test_start_print_reports_upload_succeeded_when_start_fails(monkeypatch
         201, json={"result": {"item": {"path": "cube_PLA_20m.gcode", "root": "gcodes"}}}))
     respx.post(url__regex=rf"{B}/printer/print/start.*").mock(return_value=httpx.Response(
         400, json={"error": {"message": "bad file"}}))
-    out = await srv.start_print(str(p), confirm=True)
+    out = await confirmed(srv.start_print, str(p))
     assert out["uploaded"] is True and "error" in out and out["filename"] == "cube_PLA_20m.gcode"
 
 
@@ -82,7 +83,7 @@ async def test_start_print_existing_pi_file_skips_upload(monkeypatch):
     start = respx.post(url__regex=rf"{B}/printer/print/start.*").mock(return_value=httpx.Response(200, json={"result": "ok"}))
     prev = await srv.start_print("onpi.gcode")
     assert prev["preview"]["upload_needed"] is False
-    out = await srv.start_print("onpi.gcode", confirm=True)
+    out = await confirmed(srv.start_print, "onpi.gcode")
     assert out["ok"] and out["uploaded"] is False and not up.called and start.called
 
 
@@ -99,7 +100,7 @@ async def test_start_print_refuses_while_printing(monkeypatch):
     respx.get(url__regex=rf"{B}/printer/objects/query.*").mock(return_value=httpx.Response(200, json={
         "result": {"status": {"webhooks": {"state": "ready"}, "print_stats": {"state": "printing", "filename": "busy.gcode"},
                               "display_status": {"progress": 0.5}}}}))
-    out = await srv.start_print("onpi.gcode", confirm=True)
+    out = await confirmed(srv.start_print, "onpi.gcode")
     assert out["error"] == "printer_busy" and out["current"]["filename"] == "busy.gcode"
 
 
@@ -123,8 +124,18 @@ async def test_start_print_refuses_while_paused(monkeypatch, tmp_path):
     respx.get(url__regex=rf"{B}/printer/objects/query.*").mock(return_value=httpx.Response(200, json=PAUSED))
     start = respx.post(url__regex=rf"{B}/printer/print/start.*").mock(return_value=httpx.Response(200, json={"result": "ok"}))
     p = tmp_path / "next.gcode"; p.write_text("G28\n")
-    for confirm in (False, True):
-        out = await srv.start_print(str(p), confirm=confirm)
+    for out in (await srv.start_print(str(p)), await confirmed(srv.start_print, str(p))):
         assert out["error"] == "printer_busy"
         assert out["current"] == {"filename": "running.gcode", "job_state": "paused", "progress_percent": 42}
     assert not start.called
+
+
+@respx.mock
+async def test_start_print_refuses_a_local_file_that_changed_after_the_preview(monkeypatch, tmp_path):
+    _env(monkeypatch)
+    p = tmp_path / "cube.gcode"; p.write_text("G28\n")
+    up = respx.post(f"{B}/server/files/upload").mock(return_value=httpx.Response(201, json={"result": {}}))
+    cid = (await srv.start_print(str(p)))["confirm_id"]
+    p.write_text("G28\nM104 S300\n")
+    out = await srv.start_print(str(p), confirm_id=cid)
+    assert "refused" in out["error"] and not up.called
