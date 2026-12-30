@@ -596,11 +596,21 @@ async def write_config_file(path: str, text: str, confirm_id: str | None = None)
 
 
 @mcp.tool()
-def record_verdict(verdict: str, gcode_filename: str | None = None) -> dict:
+async def record_verdict(verdict: str, gcode_filename: str | None = None) -> dict:
     """Attach your quality judgement to a finished print in the shared outcome memory, e.g. 'warped',
     'stringing', 'clean', 'layer shift at 40%'. Defaults to the most recently finished print;
-    pass gcode_filename to target another. This is what lets the slicer learn from real results."""
-    return outcomes.set_verdict(verdict, gcode_filename)
+    pass gcode_filename to target another. This is what lets the slicer learn from real results.
+    The verdict is also kept in Moonraker's database, so orcaslicer-mcp on another computer picks it
+    up; `on_printer` says whether that copy was written."""
+    row = outcomes.set_verdict(verdict, gcode_filename)
+    if row.get("job_id"):
+        try:
+            async with _client() as c:
+                await c.store_verdict(row["job_id"], row["human_verdict"])
+            row["on_printer"] = True
+        except ApiError:
+            row["on_printer"] = False
+    return row
 
 
 _TOOL_ANNOTATIONS: dict[str, tuple[str, bool, bool]] = {
@@ -643,7 +653,7 @@ _apply_annotations()
 
 # Operator switch: with KLIPPER_MCP_READ_ONLY set, the tools that change the printer are never
 # registered, so no client can call or even see them. emergency_stop stays (stopping is always
-# allowed) and so does record_verdict (it writes a note to the outcome store, not to the printer).
+# allowed) and so does record_verdict (it writes a note to the outcome store and to Moonraker's database, and moves nothing).
 _KEPT_WHEN_READ_ONLY = {"emergency_stop", "record_verdict"}
 
 if os.environ.get("KLIPPER_MCP_READ_ONLY", "").strip().lower() in {"1", "true", "yes", "on"}:

@@ -140,7 +140,10 @@ halts the printer at once (heaters and motors off); recover with `firmware_resta
 
 - `record_verdict` - attach a short human quality note ("warped", "clean", "layer shift at
   40%") to a finished print in the shared outcome store. Defaults to the most recently finished
-  print.
+  print. The verdict is also kept in Moonraker's own database (namespace `klipper_mcp`, key
+  `verdicts.<job id>`). The outcome store is a file on one machine; the printer is what every
+  machine can reach, so orcaslicer-mcp on another computer reads the verdict from there when it
+  lists the print history.
 
 ## The capture service
 

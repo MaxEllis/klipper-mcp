@@ -104,12 +104,21 @@ async def test_start_print_refuses_while_printing(monkeypatch):
     assert out["error"] == "printer_busy" and out["current"]["filename"] == "busy.gcode"
 
 
-def test_record_verdict(monkeypatch, tmp_path):
+@respx.mock
+async def test_record_verdict(monkeypatch, tmp_path):
     monkeypatch.setenv("PRINT_OUTCOMES_DIR", str(tmp_path))
-    oc.record_outcome({"job_id": "1", "filename": "a.gcode", "status": "completed", "end_time": 5.0})
-    out = srv.record_verdict("warped at the corners")
+    monkeypatch.setenv("MOONRAKER_URL", B)
+    db = respx.post(f"{B}/server/database/item").mock(return_value=httpx.Response(200, json={"result": {}}))
+    oc.record_outcome({"job_id": "00F0A1", "filename": "a.gcode", "status": "completed", "end_time": 5.0})
+    out = await srv.record_verdict("warped at the corners")
     assert out["human_verdict"] == "warped at the corners" and out["gcode_filename"] == "a.gcode"
-    assert srv.record_verdict("x", gcode_filename="nope.gcode")["error"] == "no_printed_job_found"
+    # the printer keeps a copy, keyed by job, for the slicer on another computer
+    assert out["on_printer"] is True and dict(db.calls.last.request.url.params) == {
+        "namespace": "klipper_mcp", "key": "verdicts.00F0A1", "value": "warped at the corners"}
+    assert (await srv.record_verdict("x", gcode_filename="nope.gcode"))["error"] == "no_printed_job_found"
+    db.mock(side_effect=httpx.ConnectError("down"))   # an unreachable printer never loses the verdict
+    out = await srv.record_verdict("clean")
+    assert out["human_verdict"] == "clean" and out["on_printer"] is False
 
 
 PAUSED = {"result": {"status": {"webhooks": {"state": "ready"},
