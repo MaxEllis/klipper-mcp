@@ -1,6 +1,7 @@
 """wait_until_idle, the extra read tools, config file writes, and lost replies on commands."""
 import httpx, respx
 import klipper_mcp.server as srv
+from conftest import confirmed
 from mcp.server.mcpserver import Image
 
 B = "http://x:7125"
@@ -21,8 +22,9 @@ async def test_send_gcode_with_lost_reply_says_sent_and_not_to_resend(monkeypatc
     _env(monkeypatch)
     respx.get(f"{B}/printer/info").mock(return_value=httpx.Response(200, json=READY))
     respx.get(url__regex=rf"{B}/printer/objects/query.*").mock(return_value=httpx.Response(200, json=_status()))
+    respx.get(f"{B}/printer/objects/list").mock(return_value=httpx.Response(200, json={"result": {"objects": []}}))
     respx.post(url__regex=rf"{B}/printer/gcode/script.*").mock(side_effect=httpx.ReadTimeout("slow"))
-    out = await srv.send_gcode("G28", confirm=True)
+    out = await confirmed(srv.send_gcode, "G28")
     assert out["sent_no_reply"] is True and "again" in out["next"]
 
 
@@ -31,12 +33,12 @@ async def test_start_print_lost_start_reply_reports_whether_it_started(monkeypat
     _env(monkeypatch)
     respx.get(f"{B}/printer/info").mock(return_value=httpx.Response(200, json=READY))
     respx.get(url__regex=rf"{B}/printer/objects/query.*").mock(side_effect=[
-        httpx.Response(200, json=_status()),
+        httpx.Response(200, json=_status()), httpx.Response(200, json=_status()),
         httpx.Response(200, json=_status(print_stats={"state": "printing", "filename": "onpi.gcode"}))])
     respx.get(url__regex=rf"{B}/server/files/list.*").mock(return_value=httpx.Response(
         200, json={"result": [{"path": "onpi.gcode"}]}))
     respx.post(url__regex=rf"{B}/printer/print/start.*").mock(side_effect=httpx.ReadTimeout("slow"))
-    out = await srv.start_print("onpi.gcode", confirm=True)
+    out = await confirmed(srv.start_print, "onpi.gcode")
     assert out["sent_no_reply"] is True and out["started"] is True
 
 
@@ -140,7 +142,7 @@ async def test_write_config_file_previews_a_diff_then_backs_up_and_writes(monkey
     prev = await srv.write_config_file("printer.cfg", "a\nc\n")
     assert prev["confirm_required"] and "-b" in prev["preview"]["diff"] and "+c" in prev["preview"]["diff"]
     assert not copy.called and not up.called
-    out = await srv.write_config_file("printer.cfg", "a\nc\n", confirm=True)
+    out = await confirmed(srv.write_config_file, "printer.cfg", "a\nc\n")
     assert out["ok"] and out["backup"].startswith("printer.cfg.") and out["backup"].endswith(".bak")
     assert b"source=config%2Fprinter.cfg&" in copy.calls.last.request.content
     assert b'name="root"' in up.calls.last.request.content and b"a\nc\n" in up.calls.last.request.content
@@ -148,7 +150,7 @@ async def test_write_config_file_previews_a_diff_then_backs_up_and_writes(monkey
 
 async def test_config_paths_outside_the_folder_or_binary_are_refused():
     assert "error" in await srv.read_config_file("../moonraker.db")
-    assert "error" in await srv.write_config_file("printer.cfg.bin", "x", confirm=True)
+    assert "error" in await confirmed(srv.write_config_file, "printer.cfg.bin", "x")
 
 
 @respx.mock
@@ -157,7 +159,7 @@ async def test_write_config_file_in_a_subfolder_uploads_with_the_folder_as_path(
     respx.get(f"{B}/server/files/config/macros/park.cfg").mock(return_value=httpx.Response(
         404, json={"error": {"code": 404, "message": "not found"}}))
     up = respx.post(f"{B}/server/files/upload").mock(return_value=httpx.Response(201, json={"result": {}}))
-    out = await srv.write_config_file("macros/park.cfg", "[gcode_macro PARK]\n", confirm=True)
+    out = await confirmed(srv.write_config_file, "macros/park.cfg", "[gcode_macro PARK]\n")
     assert out["ok"] and out["backup"] is None
     body = up.calls.last.request.content
     assert b'filename="park.cfg"' in body and b"macros" in body
@@ -172,3 +174,14 @@ async def test_wait_until_idle_is_not_idle_when_klipper_is_shut_down(monkeypatch
     respx.get(url__regex=rf"{B}/server/gcode_store.*").mock(return_value=httpx.Response(200, json={"result": {"gcode_store": []}}))
     out = await srv.wait_until_idle(30)
     assert out["idle"] is False and out["klippy_state"] == "shutdown" and "MCU" in out["note"]
+
+
+@respx.mock
+async def test_write_config_file_refuses_when_the_file_changed_after_the_preview(monkeypatch):
+    _env(monkeypatch)
+    read = respx.get(f"{B}/server/files/config/printer.cfg").mock(return_value=httpx.Response(200, text="a\nb\n"))
+    up = respx.post(f"{B}/server/files/upload").mock(return_value=httpx.Response(201, json={"result": {}}))
+    cid = (await srv.write_config_file("printer.cfg", "a\nc\n"))["confirm_id"]
+    read.mock(return_value=httpx.Response(200, text="a\nb\nedited by hand\n"))
+    out = await srv.write_config_file("printer.cfg", "a\nc\n", confirm_id=cid)
+    assert "refused" in out["error"] and not up.called

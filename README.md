@@ -9,12 +9,35 @@ Moonraker knows, but it never streams video.
 
 ## Install
 
+You need [uv](https://docs.astral.sh/uv/) and your printer's Moonraker address. Nothing else has
+to be installed first: `uvx` fetches klipper-mcp from PyPI the first time it runs.
+
+Claude Code:
+
 ```bash
-uv sync
+claude mcp add klipper -e MOONRAKER_URL=http://printer.local:7125 -- uvx klipper-mcp
 ```
 
-This creates `.venv/` with two entry points: `klipper-mcp` (the MCP server) and
-`klipper-mcp-capture` (the always-on outcome recorder, see below).
+Claude Desktop and other clients that take a JSON config:
+
+```json
+{
+  "mcpServers": {
+    "klipper": {
+      "command": "uvx",
+      "args": ["klipper-mcp"],
+      "env": { "MOONRAKER_URL": "http://printer.local:7125" }
+    }
+  }
+}
+```
+
+The package has two commands: `klipper-mcp` (the MCP server) and `klipper-mcp-capture` (the
+always-on outcome recorder, see below). `uv tool install klipper-mcp` puts both on your path.
+
+To only watch the printer, add `KLIPPER_MCP_READ_ONLY=1` (see Safety).
+
+To work on the code, clone the repo and run `uv sync --all-extras`, then `uv run pytest`.
 
 ## Configuration
 
@@ -27,6 +50,7 @@ Environment variables. Only `MOONRAKER_URL` is required; the rest are optional (
 | `MOONRAKER_TIMEOUT` | `15` | Seconds allowed for a whole request (read/write phases). |
 | `MOONRAKER_CONNECT_TIMEOUT` | `3` | Seconds allowed to connect. Kept short so an mDNS name that no longer resolves fails over to the IP in seconds, not after the full request timeout. |
 | `PRINT_OUTCOMES_DIR` | `~/.orcaslicer-mcp/outcomes` | Directory holding `outcomes.db`, the print-outcome store shared with orcaslicer-mcp. |
+| `KLIPPER_MCP_READ_ONLY` | off | Set to `1` to leave out every tool that changes the printer. See Safety. |
 | `PRINTER_ID` | the host name in `MOONRAKER_URL` | Tag written on every recorded row. Only matters once a second printer exists. orcaslicer-mcp uses the same rule for its printer address, so both tag a print alike when they point at the same host. |
 | `NTFY_URL` | none | A topic address on an [ntfy](https://ntfy.sh) server, for example `https://ntfy.sh/prints-x7Kq2mB9`. When set, the capture service sends a note to that topic as each print ends and reads the verdict you tap. Unset, nothing is sent anywhere. See "Notes on your phone". |
 | `NTFY_TOKEN` | none | An ntfy access token, for a topic that needs one. |
@@ -66,11 +90,14 @@ On a printer with more than one extruder, `get_printer_status` lists each one (`
 
 ### Control (two-phase, gated)
 
-Every control tool except `emergency_stop` takes a `confirm` argument. Called without
-`confirm=true` it changes nothing and returns a preview: the exact action, the exact g-code it
-would send, and the printer's current relevant values. The tool must be called again with
-`confirm=true` to actually act. This gate is enforced by the server itself, not by the MCP
-client, because a client can run with permission prompts turned off - see `src/klipper_mcp/gate.py`.
+Every control tool except `emergency_stop` takes a `confirm_id` argument. The first call
+changes nothing and returns a preview: the exact action, the exact g-code it would send, the
+printer's current relevant values, and a one-time `confirm_id`. The tool acts only when it is
+called again with the same arguments and that id. The id works once, for ten minutes, and only
+for the action that was previewed: a different temperature, another script, a g-code file or
+config file that changed in between, or a different print job is refused and needs a new
+preview. This gate is enforced by the server itself, not by the MCP client, because a client
+can run with permission prompts turned off - see `src/klipper_mcp/gate.py`.
 
 - `set_temperature` - set an extruder or bed heater target. A second extruder goes by its
   Klipper name, such as `extruder1`. Fixed ceilings: extruder 300C, bed
@@ -80,9 +107,15 @@ client, because a client can run with permission prompts turned off - see `src/k
 - `tune_live` - adjust pressure advance (0..1), Z offset (-2..2 mm), flow percent (50..150),
   fan percent (0..100) on the running or next print. Ranges are enforced; each provided value
   becomes its own g-code line sent under one confirmation.
-- `send_gcode` - send raw g-code or a Klipper macro, verbatim, no rewriting. The numeric
-  ceilings above do not apply here; the preview shows exactly what will be sent, so read it. This
-  is the general escape hatch behind the specific tools above; prefer those when they fit.
+- `send_gcode` - send raw g-code or a Klipper macro, verbatim, no rewriting. Every line is read
+  first, the way Klipper reads it. A value outside the ranges above is refused: nozzle and bed
+  temperatures (`M104`, `M109`, `M140`, `M190`, `SET_HEATER_TEMPERATURE`, `PID_CALIBRATE`),
+  pressure advance, Z offset and flow. The preview's `checks` list names each line that heats,
+  moves the head, restarts Klipper, saves config, turns the motors off or runs one of your own
+  macros, with a `caution` or `danger` level. The checks read only the text you send. They can't
+  see what a macro does inside, so a macro that heats past the ranges is not caught here
+  (Klipper's `max_temp` still applies). This is the general escape hatch behind the specific
+  tools above; prefer those when they fit.
 - `firmware_restart` - run `FIRMWARE_RESTART` to recover Klipper from a shutdown state. Unlike
   the other control tools, this one works even when Klipper is not ready (it is the fix for
   not-ready).
@@ -194,17 +227,35 @@ sqlite3 ~/.orcaslicer-mcp/outcomes/outcomes.db \
 
 ## Safety
 
-- Every control tool but `emergency_stop` is two-phase: the first call previews, the second
-  (with `confirm=true`) acts. This is enforced in the server, not left to the MCP client, because
-  a client can run with permission prompts turned off.
+- Every control tool but `emergency_stop` is two-phase: the first call previews and returns a
+  one-time `confirm_id`, the second call with that id acts. The id is tied to the exact action
+  shown, so what runs is what was previewed. This is enforced in the server, not left to the MCP
+  client, because a client can run with permission prompts turned off.
+- The id proves which action was previewed. It does not prove a person approved it: an assistant
+  that ignores its instructions can ask for a preview and use the id itself. For a printer nobody
+  is watching, use read-only mode or your client's own permission prompts.
+- Read-only mode: start the server with `KLIPPER_MCP_READ_ONLY=1` and the tools that change the
+  printer are never registered, so a client can't call or even list them. What is left is every
+  read tool, `emergency_stop` (stopping is always allowed) and `record_verdict` (a note in the
+  outcome store, nothing on the printer).
 - `set_temperature` and `tune_live` enforce fixed numeric ranges; out-of-range values are
-  refused before anything is sent.
+  refused before anything is sent. `send_gcode` applies the same ranges to raw g-code.
 - Most control tools require Klipper to be in the `ready` state first; `firmware_restart` is the
   deliberate exception, since it exists to recover from not-ready.
 - `emergency_stop` is immediate by design: no preview, no confirm, because a delay would defeat
   its purpose.
 - This is a LAN-only tool talking to a LAN-only Moonraker instance. There is no remote access
   and no camera integration.
+
+## Releasing
+
+Tests run on Linux, macOS and Windows for every push and pull request (`.github/workflows/test.yml`).
+
+Publishing a GitHub release tagged `vX.Y.Z` uploads that version to PyPI
+(`.github/workflows/publish.yml`). The tag has to match `version` in `pyproject.toml`, and the
+tests run again first. The upload uses PyPI trusted publishing, so no token is stored. The
+publisher is registered once on PyPI, under the project's Publishing settings: owner `MaxEllis`,
+repository `klipper-mcp`, workflow `publish.yml`, environment `pypi`.
 
 ## Companion project
 
