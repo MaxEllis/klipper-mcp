@@ -20,7 +20,7 @@ def _env(m):
 @respx.mock
 async def test_start_print_local_file_previews_then_uploads_and_starts(monkeypatch, tmp_path):
     _env(monkeypatch)
-    p = tmp_path / "cube_PLA_20m.gcode"; p.write_text("G28\n")
+    p = tmp_path / "cube_PLA_20m.gcode"; p.write_bytes(b"G28\n")
     up = respx.post(f"{B}/server/files/upload").mock(return_value=httpx.Response(
         201, json={"result": {"item": {"path": "cube_PLA_20m.gcode", "root": "gcodes"}}}))
     start = respx.post(url__regex=rf"{B}/printer/print/start.*").mock(return_value=httpx.Response(200, json={"result": "ok"}))
