@@ -135,6 +135,12 @@ class MoonrakerClient:
         return resp.content, resp.headers.get("content-type", "")
 
     # --- write ---
+    async def store_verdict(self, job_id: str, verdict: str) -> dict:
+        """Keep a print's verdict in Moonraker's own database too, where orcaslicer-mcp's list_print_history
+        reads it. The outcome store is one machine's file; the printer is what both machines can reach."""
+        return await self._request("POST", "/server/database/item",
+                                   params={"namespace": "klipper_mcp", "key": f"verdicts.{job_id}", "value": verdict})
+
     async def file_copy(self, source: str, dest: str) -> dict:
         return await self._request("POST", "/server/files/copy", data={"source": source, "dest": dest})
 

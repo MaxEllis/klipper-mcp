@@ -82,11 +82,16 @@ async def test_listen_stores_replies_from_the_stream(monkeypatch, tmp_path):
         raise Stop
 
     monkeypatch.setattr(notify.asyncio, "sleep", stop)
+    shared = []
+
+    async def on_verdict(row_id):
+        shared.append(row_id)
+
     try:
-        await notify.listen(NTFY)
+        await notify.listen(NTFY, on_verdict)
     except Stop:
         pass
-    assert oc.get(rid)["human_verdict"] == "failed"
+    assert oc.get(rid)["human_verdict"] == "failed" and shared == [rid]
     assert route.calls.last.request.url.params["since"] == notify.REPLAY
 
 
@@ -97,7 +102,9 @@ async def _run_capture_once(monkeypatch, tmp_path, ntfy_url):
     monkeypatch.delenv("NTFY_URL", raising=False)
     if ntfy_url:
         monkeypatch.setenv("NTFY_URL", ntfy_url)
-    stop, sent, listening = capture.asyncio.Event(), [], []
+    stop, sent, listening, shared = capture.asyncio.Event(), [], [], []
+
+    stored = []
 
     class Client:
         base_url = "http://x:7125"
@@ -106,6 +113,7 @@ async def _run_capture_once(monkeypatch, tmp_path, ntfy_url):
         async def __aexit__(self, *exc): pass
         async def server_info(self): return {}
         async def history_list(self, limit): return [{**JOB, "job_id": "OLD", "end_time": 100.0}]
+        async def store_verdict(self, job_id, verdict): stored.append((job_id, verdict))
 
     class Socket:
         async def __aenter__(self): return self
@@ -119,8 +127,11 @@ async def _run_capture_once(monkeypatch, tmp_path, ntfy_url):
         sent.append((cfg.topic, oc.get(rid)["job_id"]))
         await capture.asyncio.sleep(0)  # let the listener task start, as real network waits do
 
-    async def listen(cfg):
+    async def listen(cfg, on_verdict):
         listening.append(cfg.reply_topic)
+        oc.set_verdict("flawed", "cube.gcode")
+        await on_verdict(oc.recall(limit=1)[0]["id"])   # a tap arrives: capture copies it to the printer
+        shared.append(True)
         await capture.asyncio.Event().wait()
 
     async def no_wait(delay):
@@ -133,6 +144,7 @@ async def _run_capture_once(monkeypatch, tmp_path, ntfy_url):
     monkeypatch.setattr(notify, "listen", listen)
     await capture.run(stop)
     assert sorted(r["job_id"] for r in oc.recall(limit=5)) == ["00F0A2", "OLD"]  # both recorded either way
+    assert stored == ([("00F0A2", "flawed")] if shared else [])
     return sent, listening
 
 

@@ -88,8 +88,9 @@ def apply_reply(text: str) -> int | None:
     return int(rid) if cur.rowcount else None
 
 
-async def listen(cfg: Ntfy) -> None:
-    """Read the reply topic for as long as the service runs, reconnecting after any error."""
+async def listen(cfg: Ntfy, on_verdict=None) -> None:
+    """Read the reply topic for as long as the service runs, reconnecting after any error. `on_verdict`,
+    when given, is awaited with the row id of each verdict stored."""
     since = REPLAY
     while True:
         try:
@@ -108,6 +109,8 @@ async def listen(cfg: Ntfy) -> None:
                         rid = await asyncio.to_thread(apply_reply, str(ev.get("message") or ""))
                         if rid is not None:
                             log.info("verdict from the phone stored on row %s", rid)
+                            if on_verdict:
+                                await on_verdict(rid)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - a daemon must survive anything and retry

@@ -108,7 +108,15 @@ async def _after_disconnect(delay: float) -> float:
 async def run(stop: asyncio.Event | None = None) -> None:
     cfg = load_config()
     ntfy = notify.load()
-    listener = asyncio.create_task(notify.listen(ntfy)) if ntfy else None
+
+    async def share(row_id: int) -> None:
+        """A tapped verdict also goes to Moonraker's database, for orcaslicer-mcp on another computer."""
+        row = outcomes.get(row_id) or {}
+        if row.get("job_id"):
+            async with MoonrakerClient(cfg) as c:
+                await c.store_verdict(row["job_id"], row["human_verdict"])
+
+    listener = asyncio.create_task(notify.listen(ntfy, share)) if ntfy else None
     try:
         await _run(cfg, ntfy, stop)
     finally:

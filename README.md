@@ -202,6 +202,11 @@ three buttons: Good, Flawed and Failed. Tapping one stores that word as the prin
 same field `record_verdict` writes. A tap only fills an empty verdict, so what you wrote with
 `record_verdict` is never replaced.
 
+A verdict, tapped or written with `record_verdict`, is also kept in Moonraker's own database
+(namespace `klipper_mcp`, key `verdicts.<job id>`). The outcome store is a file on one machine;
+the printer is what every machine can reach, so orcaslicer-mcp on another computer reads the
+verdict from there when it lists the print history.
+
 To set it up, install the ntfy app, pick a topic name nobody could guess, and subscribe to it in
 the app. Then add `Environment=NTFY_URL=https://ntfy.sh/<your-topic>` to the drop-in and restart
 the service. On ntfy.sh anyone who knows the topic name can read the notes and send a verdict, so
