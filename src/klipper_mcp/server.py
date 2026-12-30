@@ -1,6 +1,7 @@
 from __future__ import annotations
 from pathlib import Path
 import asyncio
+import os
 import difflib
 import re
 import time
@@ -12,6 +13,7 @@ from .config import load_config
 from .client import MoonrakerClient
 from .errors import ApiError, NoReply, NotFound, Refused, PrinterNotReady
 from . import gate
+from . import gcode
 from . import outcomes
 from .status import summarize_status, STATUS_OBJECTS, _r
 
@@ -123,11 +125,12 @@ def _job_preview(st: dict) -> dict:
 
 
 @mcp.tool()
-async def set_temperature(heater: str, target: float, confirm: bool = False) -> dict:
+async def set_temperature(heater: str, target: float, confirm_id: str | None = None) -> dict:
     """Set a heater target. heater: 'extruder', 'bed', or on a multi-tool printer another extruder
     by its Klipper name ('extruder1', 'extruder2', ...). Hard ceilings: extruder 300C, bed 110C.
-    Refused unless Klipper is ready. TWO-PHASE: without confirm=true this returns a preview and
-    changes nothing; ask the user, then call again with confirm=true."""
+    Refused unless Klipper is ready.
+    TWO-PHASE: the first call returns a preview and a confirm_id, and changes nothing; ask the user,
+    then call again with the same arguments and that confirm_id."""
     try:
         h = heater if _EXTRUDER.fullmatch(heater or "") else _HEATERS.get(heater)
         if not h:
@@ -142,9 +145,9 @@ async def set_temperature(heater: str, target: float, confirm: bool = False) -> 
                 return {"error": f"this printer has no '{h}'",
                         "extruders": [n for n in st["temps"] if n != "bed"]}
             cur = temps["actual"]
-            if not confirm:
-                return gate.confirm_required("set_temperature", {"heater": h, "target_c": target,
-                                                                 "current_c": cur, "gcode": gcode})
+            if ask := gate.confirm("set_temperature", {"heater": h, "target_c": target, "current_c": cur,
+                                                       "gcode": gcode}, gcode, confirm_id):
+                return ask
             await c.gcode_script(gcode)
         return {"ok": True, "action": "set_temperature", "heater": h, "target_c": target}
     except (Refused, PrinterNotReady, ApiError) as e:
@@ -154,12 +157,13 @@ async def set_temperature(heater: str, target: float, confirm: bool = False) -> 
 _JOB_METHODS = {"pause_print": "print_pause", "resume_print": "print_resume", "cancel_print": "print_cancel"}
 
 
-async def _job_control(action: str, confirm: bool) -> dict:
+async def _job_control(action: str, confirm_id: str | None) -> dict:
     try:
         async with _client() as c:
             _, st = await _ready_and_status(c)
-            if not confirm:
-                return gate.confirm_required(action, _job_preview(st))
+            # Bound to the job: an approval to cancel one print can't cancel the next one.
+            if ask := gate.confirm(action, _job_preview(st), st["job"]["filename"], confirm_id):
+                return ask
             await getattr(c, _JOB_METHODS[action])()
         return {"ok": True, "action": action, "was": _job_preview(st)}
     except (PrinterNotReady, ApiError) as e:
@@ -167,35 +171,39 @@ async def _job_control(action: str, confirm: bool) -> dict:
 
 
 @mcp.tool()
-async def pause_print(confirm: bool = False) -> dict:
-    """Pause the running print. TWO-PHASE: without confirm=true this returns a preview and changes
-    nothing; ask the user, then call again with confirm=true."""
-    return await _job_control("pause_print", confirm)
+async def pause_print(confirm_id: str | None = None) -> dict:
+    """Pause the running print.
+    TWO-PHASE: the first call returns a preview and a confirm_id, and changes nothing; ask the user,
+    then call again with the same arguments and that confirm_id."""
+    return await _job_control("pause_print", confirm_id)
 
 
 @mcp.tool()
-async def resume_print(confirm: bool = False) -> dict:
-    """Resume a paused print. TWO-PHASE: without confirm=true this returns a preview and changes
-    nothing; ask the user, then call again with confirm=true."""
-    return await _job_control("resume_print", confirm)
+async def resume_print(confirm_id: str | None = None) -> dict:
+    """Resume a paused print.
+    TWO-PHASE: the first call returns a preview and a confirm_id, and changes nothing; ask the user,
+    then call again with the same arguments and that confirm_id."""
+    return await _job_control("resume_print", confirm_id)
 
 
 @mcp.tool()
-async def cancel_print(confirm: bool = False) -> dict:
-    """Cancel the running print (irreversible). TWO-PHASE: without confirm=true this returns a
-    preview and changes nothing; ask the user, then call again with confirm=true."""
-    return await _job_control("cancel_print", confirm)
+async def cancel_print(confirm_id: str | None = None) -> dict:
+    """Cancel the running print (irreversible).
+    TWO-PHASE: the first call returns a preview and a confirm_id, and changes nothing; ask the user,
+    then call again with the same arguments and that confirm_id."""
+    return await _job_control("cancel_print", confirm_id)
 
 
 @mcp.tool()
 async def tune_live(pressure_advance: float | None = None, z_offset: float | None = None,
                     flow_percent: float | None = None, fan_percent: float | None = None,
-                    confirm: bool = False) -> dict:
+                    confirm_id: str | None = None) -> dict:
     """Live-tune the running (or next) print: pressure_advance (0..1), z_offset in mm (-2..2, absolute
     baby-step offset), flow_percent (50..150), fan_percent (0..100). Sends each provided value as its
     own gcode line, in sequence, under a single confirmation. Refused unless Klipper is ready.
-    TWO-PHASE: without confirm=true this returns a preview (the exact gcode lines and current values)
-    and changes nothing; ask the user, then call again with confirm=true."""
+    TWO-PHASE: the first call returns a preview (the exact gcode lines and current values) and a
+    confirm_id, and changes nothing; ask the user, then call again with the same arguments and that
+    confirm_id."""
     try:
         lines = gate.tune_gcode(pressure_advance, z_offset, flow_percent, fan_percent)
         if not lines:
@@ -206,8 +214,8 @@ async def tune_live(pressure_advance: float | None = None, z_offset: float | Non
             _, st = await _ready_and_status(c)
             current = {"pressure_advance": st["pressure_advance"], "z_offset": st["z_offset"],
                        "flow_factor": st["flow_factor"], "fan_percent": st["fan_percent"]}
-            if not confirm:
-                return gate.confirm_required("tune_live", {"gcode": lines, "current": current})
+            if ask := gate.confirm("tune_live", {"gcode": lines, "current": current}, lines, confirm_id):
+                return ask
             for i, line in enumerate(lines):
                 try:
                     await c.gcode_script(line)
@@ -221,21 +229,26 @@ async def tune_live(pressure_advance: float | None = None, z_offset: float | Non
 
 
 @mcp.tool()
-async def send_gcode(script: str, confirm: bool = False) -> dict:
+async def send_gcode(script: str, confirm_id: str | None = None) -> dict:
     """Send raw G-code / a Klipper macro, VERBATIM: no rewriting. Multiple lines are allowed and all
-    execute under the single confirmation. The numeric ceilings enforced by set_temperature/tune_live
-    do NOT apply on this path; the preview shows the exact bytes that will be sent, so review it
-    carefully. The general actuator behind the specific tools; prefer those. Refused unless Klipper
-    is ready. TWO-PHASE: without confirm=true this returns a preview and changes nothing; ask the
-    user, then call again with confirm=true."""
+    execute under the single confirmation. Every line is read first: a temperature, pressure advance,
+    Z offset or flow value outside the limits of set_temperature/tune_live is refused, and the
+    preview's `checks` names each line that heats, moves, restarts, saves config or runs one of the
+    printer's own macros. The checks can't see inside a macro, so read the preview. The general
+    actuator behind the specific tools; prefer those. Refused unless Klipper is ready.
+    TWO-PHASE: the first call returns a preview and a confirm_id, and changes nothing; ask the user,
+    then call again with the same arguments and that confirm_id."""
     try:
         script = script.strip()
         if not script:
             return {"error": "empty_script"}
         async with _client() as c:
             _, st = await _ready_and_status(c)
-            if not confirm:
-                return gate.confirm_required("send_gcode", {"gcode": script, **_job_preview(st)})
+            macros = {n.split(" ", 1)[1].upper() for n in await c.objects_list() if n.startswith("gcode_macro ")}
+            checks = gcode.review(script, macros)
+            if ask := gate.confirm("send_gcode", {"gcode": script, "checks": checks, **_job_preview(st)},
+                                   script, confirm_id):
+                return ask
             await c.gcode_script(script)
         return {"ok": True, "action": "send_gcode", "sent": script}
     except (PrinterNotReady, ApiError) as e:
@@ -243,17 +256,18 @@ async def send_gcode(script: str, confirm: bool = False) -> dict:
 
 
 @mcp.tool()
-async def firmware_restart(confirm: bool = False) -> dict:
+async def firmware_restart(confirm_id: str | None = None) -> dict:
     """FIRMWARE_RESTART: recover Klipper from a shutdown state (e.g. after power-cycling the printer).
-    Does NOT require Klipper to be ready (it is the fix for not-ready). TWO-PHASE: without confirm=true
-    this returns a preview (the current state message) and changes nothing; ask the user, then call
-    again with confirm=true."""
+    Does NOT require Klipper to be ready (it is the fix for not-ready).
+    TWO-PHASE: the first call returns a preview (the current state message) and a confirm_id, and
+    changes nothing; ask the user, then call again with the same arguments and that confirm_id."""
     try:
         async with _client() as c:
             info = await c.printer_info()
-            if not confirm:
-                return gate.confirm_required("firmware_restart", {
-                    "klippy_state": info.get("state"), "klippy_message": (info.get("state_message") or "").strip()})
+            if ask := gate.confirm("firmware_restart", {
+                    "klippy_state": info.get("state"),
+                    "klippy_message": (info.get("state_message") or "").strip()}, None, confirm_id):
+                return ask
             await c.firmware_restart()
         return {"ok": True, "action": "firmware_restart", "was_state": info.get("state")}
     except ApiError as e:
@@ -273,14 +287,14 @@ async def emergency_stop() -> dict:
 
 
 @mcp.tool()
-async def start_print(path: str, confirm: bool = False) -> dict:
+async def start_print(path: str, confirm_id: str | None = None) -> dict:
     """Start a print. path = a LOCAL gcode file on this server (e.g. one saved by orcaslicer-mcp's
     save_gcode; it is uploaded to the printer under its basename) OR a filename already staged on
     the printer, including in a subdirectory (see list_gcode_files; no upload). A bare name that
     also exists as a local file in this server's working directory is treated as local and
     uploaded; the preview's upload_needed / overwrites_existing fields show which. TWO-PHASE:
-    without confirm=true this returns a preview and changes nothing; ask the user, then call
-    again with confirm=true. Refused unless Klipper is ready and idle."""
+    the first call returns a preview and a confirm_id, and changes nothing; ask the user, then call
+    again with the same arguments and that confirm_id. Refused unless Klipper is ready and idle."""
     try:
         local = Path(path)
         is_local = local.exists() and local.is_file()
@@ -302,8 +316,11 @@ async def start_print(path: str, confirm: bool = False) -> dict:
                        "overwrites_existing": overwrites_existing,
                        "size_bytes": local.stat().st_size if is_local else None,
                        "klippy_state": st["klippy"]["state"], "job_state": st["job"]["state"]}
-            if not confirm:
-                return gate.confirm_required("start_print", preview)
+            # Bound to the file as previewed: a local file that changed since needs a new preview.
+            stat = local.stat() if is_local else None
+            if ask := gate.confirm("start_print", preview,
+                                   [filename, is_local, stat and [stat.st_size, stat.st_mtime_ns]], confirm_id):
+                return ask
             if is_local:
                 try:
                     await c.upload_gcode(str(local), filename)
@@ -542,12 +559,13 @@ async def read_config_file(path: str) -> dict:
 
 
 @mcp.tool()
-async def write_config_file(path: str, text: str, confirm: bool = False) -> dict:
+async def write_config_file(path: str, text: str, confirm_id: str | None = None) -> dict:
     """Replace the text of a file in the printer's config folder. Before writing it copies the old
     file to '<path>.<time>.bak' in the same folder. Klipper only reads the new text at its next
     restart: this tool doesn't restart it (use firmware_restart, or send RESTART). A new file is
-    written as is. TWO-PHASE: without confirm=true this returns a preview (a diff against the
-    current file) and changes nothing; ask the user, then call again with confirm=true."""
+    written as is.
+    TWO-PHASE: the first call returns a preview (a diff against the current file) and a confirm_id,
+    and changes nothing; ask the user, then call again with the same arguments and that confirm_id."""
     if bad := _config_path_ok(path):
         return {"error": bad}
     try:
@@ -559,9 +577,11 @@ async def write_config_file(path: str, text: str, confirm: bool = False) -> dict
             diff = "".join(difflib.unified_diff((old or "").splitlines(keepends=True),
                                                 text.splitlines(keepends=True),
                                                 fromfile=f"{path} (now)", tofile=f"{path} (new)"))
-            if not confirm:
-                return gate.confirm_required("write_config_file", {
-                    "path": path, "new_file": old is None, "diff": diff or "(no change)"})
+            # Bound to the new text and to the file as it was when the diff was shown.
+            if ask := gate.confirm("write_config_file", {"path": path, "new_file": old is None,
+                                                         "diff": diff or "(no change)"},
+                                   [path, text, old], confirm_id):
+                return ask
             if old == text:
                 return {"ok": True, "action": "write_config_file", "path": path, "changed": False}
             backup = None
@@ -620,6 +640,16 @@ def _apply_annotations() -> None:
 
 
 _apply_annotations()
+
+# Operator switch: with KLIPPER_MCP_READ_ONLY set, the tools that change the printer are never
+# registered, so no client can call or even see them. emergency_stop stays (stopping is always
+# allowed) and so does record_verdict (it writes a note to the outcome store, not to the printer).
+_KEPT_WHEN_READ_ONLY = {"emergency_stop", "record_verdict"}
+
+if os.environ.get("KLIPPER_MCP_READ_ONLY", "").strip().lower() in {"1", "true", "yes", "on"}:
+    for _name, (_, _read_only, _) in _TOOL_ANNOTATIONS.items():
+        if not _read_only and _name not in _KEPT_WHEN_READ_ONLY:
+            mcp.remove_tool(_name)
 
 
 def main() -> None:

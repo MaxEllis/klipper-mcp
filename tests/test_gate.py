@@ -3,11 +3,23 @@ from klipper_mcp import gate
 from klipper_mcp.errors import Refused, PrinterNotReady
 
 
-def test_confirm_required_shape():
-    out = gate.confirm_required("set_temperature", {"heater": "extruder", "target": 210})
+def test_confirm_first_call_returns_a_preview_and_an_id():
+    out = gate.confirm("set_temperature", {"heater": "extruder", "target": 210}, "M104 S210", None)
     assert out["confirm_required"] is True and out["action"] == "set_temperature"
-    assert out["preview"]["target"] == 210
-    assert "confirm=true" in out["how"].lower()
+    assert out["preview"]["target"] == 210 and len(out["confirm_id"]) == 8
+    assert "confirm_id" in out["how"]
+    assert gate.confirm("set_temperature", {}, "M104 S210", out["confirm_id"]) is None
+
+
+def test_confirm_id_expires(monkeypatch):
+    cid = gate.confirm("x", {}, None, None)["confirm_id"]
+    now = gate.time.monotonic()
+    monkeypatch.setattr(gate.time, "monotonic", lambda: now + gate.CONFIRM_TTL_S + 1)
+    with pytest.raises(Refused, match="expired"):
+        gate.confirm("x", {}, None, cid)
+    # Expired ids are dropped when the next one is issued.
+    gate.confirm("x", {}, None, None)
+    assert cid not in gate._PENDING and len(gate._PENDING) == 1
 
 
 def test_bounds_refuse_and_allow():
